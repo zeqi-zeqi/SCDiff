@@ -314,7 +314,8 @@ class PVConv(nn.Module):
             else:
                 voxel_features_4d = voxel_layers(voxel_features_4d)
 
-        voxel_features = trilinear_devoxelize(voxel_features_4d, voxel_coords, r, self.training)
+        # The trilinear CUDA operator accepts float32 inputs under mixed precision.
+        voxel_features = trilinear_devoxelize(voxel_features_4d.float(), voxel_coords, r, self.training)
 
         fused_features = voxel_features
         if self.add_point_feat:

@@ -272,11 +272,14 @@ def get_dataset(
     aug_rotate=True,
     patch_size=2048,
     resolutions=["10000_poisson", "30000_poisson", "50000_poisson"],
+    scale_d=0.2,
 ):
     if noise_max > 0:
-        transform = standard_train_transforms(noise_std_max=noise_max, noise_std_min=noise_min, rotate=aug_rotate)
+        transform = standard_train_transforms(
+            noise_std_max=noise_max, noise_std_min=noise_min, rotate=aug_rotate, scale_d=scale_d
+        )
     else:
-        transform = standard_train_transforms_clean(rotate=aug_rotate)
+        transform = standard_train_transforms_clean(rotate=aug_rotate, scale_d=scale_d)
 
     ds = PairedPatchDataset(
         datasets=[

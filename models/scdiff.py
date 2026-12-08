@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from ema_pytorch import EMA
 from loguru import logger
+from pytorch3d.ops import knn_points
 from torch import Tensor
 from tqdm import tqdm
 
@@ -16,6 +17,28 @@ from .loss import get_loss
 # -----------------------------------------------------------------------------
 # Diffusion schedule helpers
 # -----------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _scdiff_geometry(points: Tensor, k: int, eps: float) -> Tuple[Tensor, Tensor]:
+    """Centred KNN covariance (Eq. 14), PCA normals and raw planarity."""
+    points = points.contiguous()
+    num_points = points.shape[1]
+    k = min(k, num_points - 1)
+    if k == 0:
+        return torch.zeros_like(points), points.new_zeros(points.shape[:2])
+
+    distances, indices, _ = knn_points(points, points, K=k + 1, return_sorted=False)
+    query = torch.arange(num_points, device=points.device).view(1, -1, 1)
+    distances.masked_fill_(indices == query, float("inf"))
+    nearest = distances.topk(k, dim=-1, largest=False).indices
+    neighbors = _gather_neighbors(points, indices.gather(-1, nearest))
+    centered = neighbors - neighbors.mean(dim=2, keepdim=True)
+    covariance = centered.transpose(-1, -2) @ centered / k
+    eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+    eigenvalues = eigenvalues.clamp_min(0.0)
+    planarity = (eigenvalues[..., 1] - eigenvalues[..., 0]) / (eigenvalues[..., 2] + eps)
+    return eigenvectors[..., 0], planarity
 
 
 def space_indices(num_steps: int, count: int) -> List[int]:
@@ -148,6 +171,7 @@ class SCDiff(DiffusionModel):
         self.sampling_timesteps = cfg.diffusion.sampling_timesteps
         self.ot_ode = cfg.diffusion.ot_ode
         self.cfg = cfg
+        self.scdiff = cfg.diffusion.get("scdiff")
         self.cond_x1 = cfg.diffusion.cond_x1 if "cond_x1" in cfg.diffusion else False
         self.add_x1_noise = cfg.diffusion.add_x1_noise if "add_x1_noise" in cfg.diffusion else False
         self.objective = cfg.diffusion.objective if "objective" in cfg.diffusion else "pred_noise"
@@ -158,35 +182,46 @@ class SCDiff(DiffusionModel):
 
         # Denoising backbone and EMA teacher.
         self.model = model.to(self.device)
-        ema_decay = cfg.model.EMA.decay if "EMA" in cfg.model and "decay" in cfg.model.EMA else 0.999
-        self.ema = EMA(self.model, beta=ema_decay) if cfg.model.ema else None
+        self.ema = None
+        if self.scdiff is not None:
+            if not cfg.model.ema:
+                raise ValueError("SCDiff requires EMA for the dynamic reference.")
+            decay = cfg.model.EMA.decay
+            self.ema = EMA(self.model, beta=decay, min_value=decay, update_every=1, update_after_step=0)
+        elif cfg.model.ema:
+            ema_decay = cfg.model.get("EMA", {}).get("decay", 0.999)
+            self.ema = EMA(self.model, beta=ema_decay)
 
         # Bridge schedule buffers.
-        betas = make_beta_schedule(
-            n_timestep=cfg.diffusion.timesteps,
-            linear_start=cfg.diffusion.beta_start,
-            linear_end=cfg.diffusion.beta_end,
-        )
-        if self.symmetric:
-            betas = np.concatenate(
-                [
-                    betas[: cfg.diffusion.timesteps // 2],
-                    np.flip(betas[: cfg.diffusion.timesteps // 2]),
-                ]
+        if self.scdiff is not None:
+            betas = np.linspace(cfg.diffusion.beta_start, cfg.diffusion.beta_end, self.timesteps)
+        else:
+            betas = make_beta_schedule(
+                n_timestep=self.timesteps,
+                linear_start=cfg.diffusion.beta_start,
+                linear_end=cfg.diffusion.beta_end,
             )
+            if self.symmetric:
+                half = betas[: self.timesteps // 2]
+                betas = np.concatenate((half, np.flip(half)))
 
         self.noise_levels = (
             torch.linspace(
                 cfg.diffusion.t0,
                 cfg.diffusion.T,
-                cfg.diffusion.timesteps,
+                self.timesteps + int(self.scdiff is not None),
                 dtype=torch.float32,
             ).to(self.device)
             * cfg.diffusion.timesteps
         )
 
-        std_fwd = np.sqrt(np.cumsum(betas))
-        std_bwd = np.sqrt(np.flip(np.cumsum(np.flip(betas))))
+        if self.scdiff is not None:
+            # SCDiff indexes T variance increments by T+1 bridge states.
+            std_fwd = np.sqrt(np.concatenate(([0.0], np.cumsum(betas))))
+            std_bwd = np.sqrt(np.concatenate((np.cumsum(betas[::-1])[::-1], [0.0])))
+        else:
+            std_fwd = np.sqrt(np.cumsum(betas))
+            std_bwd = np.sqrt(np.flip(np.cumsum(np.flip(betas))))
         mu_x0, mu_x1, var = compute_gaussian_product_coef(std_fwd, std_bwd)
         std_sb = np.sqrt(var)
 
@@ -211,6 +246,61 @@ class SCDiff(DiffusionModel):
             register_buffer("loss_weight", maybe_clipped_snr / snr)
         elif self.objective == "pred_x0":
             register_buffer("loss_weight", maybe_clipped_snr)
+
+    def _scdiff_loss(
+        self,
+        pred: Tensor,
+        gt: Tensor,
+        steps: Tensor,
+        xt: Tensor,
+        noisy: Tensor,
+        noise_levels: Tensor,
+        x_cond: Optional[Tensor],
+    ) -> Tensor:
+        cfg = self.scdiff
+        with torch.cuda.amp.autocast(enabled=False):
+            base_loss = self.calculate_loss(pred.float(), gt.float())
+            pred_x0 = self.compute_pred_x0_from_eps(steps, xt.float(), pred.float()).transpose(1, 2)
+
+        progress = 1.0 - steps.float() / self.timesteps
+        gate = ((progress - cfg.p_a) / (cfg.p_b - cfg.p_a)).clamp(0.0, 1.0)
+        with torch.no_grad():
+            self.ema.ema_model.eval()
+            ema_out = self.ema(xt, noise_levels, x_cond=x_cond)
+            ema_x0 = self.compute_pred_x0_from_eps(steps, xt, ema_out.float()).transpose(1, 2)
+
+        with torch.cuda.amp.autocast(enabled=False):
+            with torch.no_grad():
+                # Estimate the reference from the current patch and hold it fixed for this loss.
+                base = noisy.float().transpose(1, 2)
+                _, planarity = _scdiff_geometry(base, cfg.k_base, cfg.eps)
+                gamma = cfg.gamma_max * (gate * progress).unsqueeze(1) * planarity
+                candidate = cfg.alpha_fuse * ema_x0 + (1.0 - cfg.alpha_fuse) * pred_x0.detach()
+                reference = base.lerp(candidate, gamma.unsqueeze(-1))
+                normals, raw_weights = _scdiff_geometry(reference, cfg.k, cfg.eps)
+                weights = (raw_weights / (raw_weights.mean(dim=1, keepdim=True) + cfg.eps))
+                weights = weights.clamp(0.0, cfg.w_max)
+
+            displacement = pred_x0 - reference
+            normal = (displacement * normals).sum(dim=-1, keepdim=True) * normals
+            tangent = displacement - normal
+            delta = cfg.robust_delta
+            normal_penalty = (normal.square().sum(dim=-1) + delta**2).sqrt() - delta
+            tangent_penalty = (tangent.square().sum(dim=-1) + delta**2).sqrt() - delta
+            surface = (weights * (cfg.alpha * normal_penalty + cfg.beta * tangent_penalty)).mean(dim=1)
+            stage = progress.square() * (3.0 - 2.0 * progress)
+            scaled_surface = cfg.lambda_surf * stage * surface
+            cap = (cfg.eta * base_loss.detach() / (scaled_surface.detach() + cfg.eps)).clamp(max=1.0)
+            effective_surface = cap * scaled_surface
+
+        self._log_base_loss = base_loss.detach().mean()
+        self._log_phys_raw = surface.detach().mean()
+        self._log_phys_weighted = effective_surface.detach().mean()
+        self._log_curriculum_phys_scale = stage.mean()
+        self._log_t_mean = steps.float().mean()
+        self._log_ref_blend_mean = gamma.mean()
+        self._log_ref_blend_active = (gamma > 0.0).float().mean()
+        return (base_loss + effective_surface).mean()
 
     def get_std_fwd(self, step: Tensor, xdim: Tuple[int, ...] = None):
         std_fwd = self.std_fwd[step]
@@ -499,8 +589,9 @@ class SCDiff(DiffusionModel):
     ) -> Tuple[Tensor, Tensor]:
         """Sample from the bridge using the configured DDPM schedule."""
         sampling_steps = sampling_steps or self.timesteps - 1
-        assert 0 < sampling_steps < self.timesteps == len(self.betas)
-        steps = space_indices(self.timesteps, sampling_steps + 1)
+        num_states = len(self.noise_levels)
+        assert 0 < sampling_steps < num_states == len(self.std_fwd)
+        steps = space_indices(num_states, sampling_steps + 1)
 
         log_count = min(len(steps) - 1, log_count)
         log_steps = [steps[i] for i in space_indices(len(steps) - 1, log_count)]
@@ -510,6 +601,8 @@ class SCDiff(DiffusionModel):
             logger.info(f"[DDPM Sampling] T={self.timesteps}, {sampling_steps=}!")
 
         self.model.eval()
+        if self.scdiff is not None and use_ema:
+            self.ema.ema_model.eval()
 
         def pred_x0_fn(xt, step, x1, x_cond=None):
             step = torch.full((xt.shape[0],), step, device=self.device, dtype=torch.long)
@@ -587,7 +680,9 @@ class SCDiff(DiffusionModel):
         x_cond: Optional[Tensor] = None,
         current_step: Optional[int] = None,
     ) -> Tensor:
-        steps = torch.randint(0, self.timesteps, (x0.shape[0],), device=self.device)
+        # The exact clean endpoint has zero variance and no noise-regression target.
+        first = 1 if self.scdiff is not None else 0
+        steps = torch.randint(first, self.timesteps + first, (x0.shape[0],), device=self.device)
 
         if self.add_x1_noise:
             x1 = x1 + torch.randn_like(x1)
@@ -602,6 +697,8 @@ class SCDiff(DiffusionModel):
 
         noise_levels = self.noise_levels[steps].detach()
         pred = self.model(xt, noise_levels, x_cond=x_cond_model)
+        if self.scdiff is not None:
+            return self._scdiff_loss(pred, gt, steps, xt, x1, noise_levels, x_cond_model)
 
         base_loss = self.calculate_loss(pred, gt)
         if self.weight_loss:

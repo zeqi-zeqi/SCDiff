@@ -17,6 +17,17 @@ from models.train_utils import set_seed
 from utils.utils import NormalizeUnitSphere, write_array_to_xyz
 
 
+def apply_scdiff_inference_defaults(cfg: DictConfig) -> None:
+    if cfg.diffusion.get("scdiff") is not None:
+        cfg.steps = cfg.diffusion.sampling_timesteps if cfg.steps is None else cfg.steps
+        cfg.use_ema = True
+        cfg.niters = cfg.sampling.num_iter
+        cfg.niters_noise_levels = None
+        cfg.disable_outlier_suppression = True
+    elif cfg.steps is None:
+        cfg.steps = 5
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_path", type=str, default="./data/objects/examples/", help="Path to noisy point clouds.")
@@ -31,7 +42,7 @@ def parse_args():
     parser.add_argument("--use_ema", action="store_true", help="Use EMA model for prediction.")
     parser.add_argument("--save_intermediate", action="store_true", help="Save intermediate steps.")
     parser.add_argument("--gpu", type=str, default="cuda:0", help="GPU to use.")
-    parser.add_argument("--steps", type=int, default=5, help="Number of steps for the diffusion.")
+    parser.add_argument("--steps", type=int, default=None, help="Number of reverse diffusion steps.")
     parser.add_argument("--niters", type=int, default=1, help="Number of outer denoising iterations.")
     parser.add_argument(
         "--niters_noise_levels",
@@ -51,6 +62,7 @@ def parse_args():
     cfg = omegaconf.OmegaConf.merge(cfg, omegaconf.OmegaConf.create(vars(args)))
     cfg.restart = False
     cfg.local_rank = 0
+    apply_scdiff_inference_defaults(cfg)
     return cfg
 
 
@@ -270,14 +282,33 @@ def patch_based_denoise(
     """
     assert pcl_noisy.dim() == 2, "The shape of input point cloud must be (N, 3)."
     num_points = pcl_noisy.shape[0]
+    if num_points == 0:
+        raise ValueError("Cannot denoise an empty point cloud.")
+    scdiff = cfg is not None and cfg.get("diffusion", {}).get("scdiff") is not None
+    model_patch_size = cfg.data.npoints if scdiff else patch_size
     patch_size = min(patch_size, num_points)
 
     pcl_noisy_batch = pcl_noisy.unsqueeze(0)
     num_seeds = max(1, int(seed_k * num_points / max(patch_size, 1)))
-    seed_points, _ = farthest_point_sampling(pcl_noisy_batch, num_seeds)
-    seed_points = seed_points[0]
-
-    patches, patch_indices = _extract_patches(pcl_noisy, seed_points, patch_size)
+    if scdiff and patch_size == num_points:
+        patch_indices = torch.arange(num_points, device=pcl_noisy.device).unsqueeze(0)
+        patches = pcl_noisy_batch
+    else:
+        seed_points, _ = farthest_point_sampling(pcl_noisy_batch, num_seeds)
+        patches, patch_indices = _extract_patches(pcl_noisy, seed_points[0], patch_size)
+        if scdiff:
+            covered = torch.zeros(num_points, dtype=torch.bool, device=pcl_noisy.device)
+            covered[patch_indices] = True
+            missing = (~covered).nonzero(as_tuple=True)[0]
+            if missing.numel():
+                _, extra, _ = pytorch3d.ops.knn_points(
+                    pcl_noisy[missing].unsqueeze(0), pcl_noisy_batch, K=patch_size, return_sorted=True
+                )
+                extra = extra[0]
+                needs_seed = ~(extra == missing.unsqueeze(1)).any(dim=1)
+                extra[needs_seed, -1] = missing[needs_seed]
+                patch_indices = torch.cat((patch_indices, extra))
+                patches = pcl_noisy[patch_indices]
 
     model.eval()
 
@@ -285,29 +316,41 @@ def patch_based_denoise(
     patches_centered = patches - centers
     scale = torch.norm(patches_centered, dim=-1).amax(dim=1, keepdim=True).clamp_min(1e-6)
     patches_normed = patches_centered / scale.unsqueeze(-1)
-    out = model.sample(
-        x_start=patches_normed.transpose(1, 2),
-        use_ema=cfg.use_ema,
-        steps=cfg.steps,
-        log_count=cfg.steps,
-        verbose=False,
-    )
+    if scdiff and patch_size < model_patch_size:
+        padding_indices = torch.arange(model_patch_size, device=pcl_noisy.device) % patch_size
+        patches_normed = patches_normed[:, padding_indices]
+    batch_size = cfg.sampling.bs if scdiff else len(patches)
+    predictions = []
+    trajectories = []
+    for batch in patches_normed.split(batch_size):
+        out = model.sample(
+            x_start=batch.transpose(1, 2),
+            use_ema=cfg.use_ema,
+            steps=cfg.steps,
+            log_count=cfg.steps if save_intermediate else 1,
+            verbose=False,
+        )
+        predictions.append(out["x_pred"][..., :patch_size].transpose(1, 2))
+        if save_intermediate:
+            trajectories.append(out["x_chain"][..., :patch_size].transpose(-2, -1))
 
     patch_weights = _compute_patch_weights(patches, centers)
-    patches_denoised = out["x_pred"].transpose(1, 2)
+    if scdiff:
+        patch_weights = patch_weights.clamp_min(1e-8)
+    patches_denoised = torch.cat(predictions)
 
     patches_denoised = patches_denoised * scale.unsqueeze(-1) + centers
     pcl_denoised = _fuse_patch_predictions(patches_denoised, patch_indices, patch_weights, pcl_noisy)
 
-    if cfg is None or not cfg.get("disable_outlier_suppression", False):
+    if not scdiff and not cfg.get("disable_outlier_suppression", False):
         pcl_denoised = _suppress_outliers(
             pcl_denoised,
-            k=int(cfg.get("outlier_k", 16)) if cfg is not None else 16,
-            alpha=float(cfg.get("outlier_alpha", 2.75)) if cfg is not None else 2.75,
+            k=int(cfg.get("outlier_k", 16)),
+            alpha=float(cfg.get("outlier_alpha", 2.75)),
         )
 
     if save_intermediate:
-        patches_steps = out["x_chain"].transpose(-2, -1)
+        patches_steps = torch.cat(trajectories)
         patches_steps = patches_steps * scale[:, None, :, None] + centers.unsqueeze(1)
         pcl_steps_denoised = [
             _fuse_patch_predictions(patches_steps[:, step_idx], patch_indices, patch_weights, pcl_noisy)
@@ -373,7 +416,7 @@ def sample(
                     pcl_next, pcl_next_steps = patch_based_denoise(
                         model=model,
                         pcl_noisy=pcl_next,
-                        patch_size=2048,
+                        patch_size=cfg.data.get("npoints", 2048),
                         seed_k=cfg.k,
                         cfg=cfg,
                         save_intermediate=cfg.save_intermediate,

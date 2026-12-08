@@ -124,6 +124,7 @@ def safe_wandb_log(data: dict, step: int, use_wandb: bool) -> None:
 
 def train(cfg: DictConfig) -> None:
     is_main_process = cfg.local_rank == 0
+    scdiff = cfg.diffusion.get("scdiff") is not None
 
     logger.remove()
 
@@ -231,6 +232,9 @@ def train(cfg: DictConfig) -> None:
             use_wandb = False
 
     ampscaler = torch.cuda.amp.GradScaler(enabled=cfg.training.amp)
+    if scdiff and ckpt is not None and not cfg.restart:
+        ampscaler.load_state_dict(ckpt["scaler_state"])
+
 
     train_iter = save_iter(train_loader, train_sampler)
     torch.cuda.empty_cache()
@@ -254,7 +258,8 @@ def train(cfg: DictConfig) -> None:
             x_cond = data_batch["x_cond"]
             x_start = data_batch["x_start"]
 
-            loss = model(x_gt, x1=x_start, x_cond=x_cond, current_step=step)
+            with torch.cuda.amp.autocast(enabled=scdiff and cfg.training.amp):
+                loss = model(x_gt, x1=x_start, x_cond=x_cond, current_step=step)
             loss /= cfg.training.accumulation_steps
             loss_accum += loss.detach()
 
@@ -344,13 +349,19 @@ def train(cfg: DictConfig) -> None:
                 use_wandb=use_wandb,
             )
 
-        if (step + 1) % cfg.training.save_interval == 0:
+        if (step + 1) % cfg.training.save_interval == 0 or (scdiff and step + 1 == cfg.training.steps):
             if is_main_process:
                 save_dict = {
                     "step": step + 1,
                     "model_state": model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
                 }
+                if scdiff:
+                    save_dict.update(
+                        scdiff_bridge=True,
+                        scheduler_state=lr_scheduler.state_dict(),
+                        scaler_state=ampscaler.state_dict(),
+                    )
                 torch.save(save_dict, "%s/step_%d.pth" % (cfg.output_dir, step + 1))
                 logger.info("Saved checkpoint to {}", cfg.output_dir)
 
@@ -366,7 +377,7 @@ def train(cfg: DictConfig) -> None:
 
 
 
-        if (step + 1) % cfg.training.viz_interval == 0:
+        if val_loader is not None and (step + 1) % cfg.training.viz_interval == 0:
             if cfg.distribution_type == "multi":
                 dist.barrier()
 
@@ -498,7 +509,7 @@ if __name__ == "__main__":
 
     opt.ngpus_per_node = torch.cuda.device_count()
 
-    torch.set_float32_matmul_precision("high")
+    torch.set_float32_matmul_precision("highest" if opt.diffusion.get("scdiff") is not None else "high")
 
     if opt.distribution_type == "multi":
         opt.world_size = opt.ngpus_per_node * opt.world_size

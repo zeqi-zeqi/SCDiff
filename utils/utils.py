@@ -105,6 +105,7 @@ class NormalizeUnitSphere(object):
         pcl = pcl - center
         if scale is None:
             scale = (pcl**2).sum(dim=1, keepdim=True).sqrt().max(dim=0, keepdim=True)[0]  # (1, 1)
+            scale = torch.where(scale > 0, scale, torch.ones_like(scale))
         pcl = pcl / scale
         return pcl, center, scale
 

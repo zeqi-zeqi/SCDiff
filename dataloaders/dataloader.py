@@ -47,14 +47,26 @@ def get_dataloader(
     collate_fn = None
 
     if opt.data.dataset == "PUNet":
+        dataset_options = {}
+        if opt.diffusion.get("scdiff") is not None:
+            dataset_options = {
+                "patch_size": opt.data.npoints,
+                "noise_min": opt.data.noise_min,
+                "noise_max": opt.data.noise_max,
+                "aug_rotate": opt.data.augment,
+                "scale_d": 0.0,
+            }
         train_dataset = get_dataset(
             dataset_root=opt.data.data_dir,
             split="train",
+            **dataset_options,
         )
-        test_dataset = get_dataset(
-            dataset_root=opt.data.data_dir,
-            split="test",
-        )
+        if opt.training.get("validate", True):
+            test_dataset = get_dataset(
+                dataset_root=opt.data.data_dir,
+                split="test",
+                **dataset_options,
+            )
     else:
         raise NotImplementedError(f"Dataset {opt.data.dataset} not implemented!")
 
@@ -83,7 +95,7 @@ def get_dataloader(
             shuffle=train_sampler is None,
             num_workers=int(opt.data.workers),
             pin_memory=True,
-            drop_last=False,
+            drop_last=opt.diffusion.get("scdiff") is not None and not sampling,
             collate_fn=collate_fn,
         )
         if train_dataset is not None

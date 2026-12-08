@@ -54,7 +54,11 @@ def load_optim_sched(cfg: Dict, model: torch.nn.Module, model_ckpt: str = None) 
     if model_ckpt is not None and not cfg.restart:
         try:
             optimizer.load_state_dict(model_ckpt["optimizer_state"])
+            if cfg.diffusion.get("scdiff") is not None:
+                lr_scheduler.load_state_dict(model_ckpt["scheduler_state"])
         except Exception as e:
+            if cfg.diffusion.get("scdiff") is not None:
+                raise
             logger.warning(e)
     logger.info("Optimizer and scheduler prepared")
 
@@ -116,7 +120,23 @@ def load_diffusion(cfg: Dict) -> tuple:
     if cfg.model_path != "":
         ckpt = torch.load(cfg.model_path, map_location=torch.device("cpu"))
 
-        if not cfg.restart:
+        if model.scdiff is not None:
+            if not ckpt.get("scdiff_bridge") and not cfg.restart:
+                raise ValueError("This checkpoint was saved with a different bridge schedule.")
+            model_state = ckpt["model_state"]
+            model_dict = extract_from_state_dict(model_state, "model.")
+            if model_dict and all(key.startswith("module.") for key in model_dict):
+                model_dict = extract_from_state_dict(model_dict, "module.")
+            backbone.load_state_dict(model_dict, strict=True)
+            if cfg.restart:
+                model.ema.copy_params_from_model_to_ema()
+            else:
+                ema_dict = extract_from_state_dict(model_state, "ema.")
+                model.ema.load_state_dict(ema_dict, strict=True)
+                cfg.start_step = ckpt["step"]
+        elif ckpt.get("scdiff_bridge"):
+            raise ValueError("Load this SCDiff checkpoint with its matching opt.yaml.")
+        elif not cfg.restart:
             cfg.start_step = ckpt["step"] + 1
 
             try:
@@ -175,7 +195,7 @@ def extract_from_state_dict(state_dict: Dict, pattern: str) -> Dict:
     Returns:
         Dict: A dictionary containing the matched key-value pairs.
     """
-    matched_kv_pairs = {k.replace(pattern, ""): v for k, v in state_dict.items() if k.startswith(pattern)}
+    matched_kv_pairs = {k[len(pattern):]: v for k, v in state_dict.items() if k.startswith(pattern)}
     return matched_kv_pairs
 
 

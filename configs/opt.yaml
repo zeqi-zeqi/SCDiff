@@ -1,0 +1,117 @@
+data:
+  data_dir: data/objects/
+  dataset: PUNet
+  augment: true
+  noise_min: 0.010
+  noise_max: 0.020
+  use_rgb_features: false
+  workers: 4
+  npoints: 2048
+diffusion:
+  timesteps: 1000
+  sampling_timesteps: 10
+  objective: pred_noise
+  schedule: linear
+  sampling_strategy: DDPM
+  loss_type: mse
+  beta_start: 0.0001
+  beta_end: 0.02
+  t0: 0.0001
+  T: 1.0
+  ot_ode: false
+  weight_loss: false
+  snr_clip: false
+  scdiff:
+    k_base: 24
+    k: 24
+    alpha: 0.7
+    beta: 0.3
+    robust_delta: 0.01
+    lambda_surf: 0.0015
+    eta: 0.15
+    # The paper specifies the formulas without numerical values for these coefficients.
+    alpha_fuse: 0.7
+    gamma_max: 0.35
+    p_a: 0.8
+    p_b: 1.0
+    w_max: 3.0
+    eps: 1.0e-8
+model:
+  type: PVD
+  ema: true
+  in_dim: 3
+  extra_feature_channels: 0
+  out_dim: 3
+  time_embed_dim: 64
+  dropout: 0.15
+  EMA:
+    decay: 0.999
+  PVD:
+    use_global_embedding: true
+    global_embedding_dim: 1024
+    feat_embed_dim: 32
+    attention_type: linear
+    attention_heads: 4
+    size: large
+    attentions:
+    - 0
+    - 0
+    - 0
+    - 1
+    channels:
+    - 32
+    - 64
+    - 128
+    - 256
+    - 512
+    voxel_resolutions:
+    - 32
+    - 16
+    - 8
+    - 8
+    n_sa_blocks:
+    - 1
+    - 2
+    - 1
+    - 1
+    n_fp_blocks:
+    - 1
+    - 2
+    - 1
+    - 1
+    radius:
+    - 0.1
+    - 0.2
+    - 0.4
+    - 0.8
+    out_mlp: 128
+sampling:
+  bs: 32
+  num_iter: 1
+training:
+  validate: false
+  optimizer:
+    type: AdamW
+    lr: 0.0003
+    beta1: 0.9
+    beta2: 0.999
+    weight_decay: 1.0e-05
+  scheduler:
+    type: ExponentialLR
+    lr_gamma: 0.9999952
+  grad_clip:
+    enabled: true
+    value: 1.0
+  bs: 64
+  overfit: false
+  amp: true
+  steps: 480000
+  accumulation_steps: 1
+  log_interval: 300
+  save_interval: 20000
+  viz_interval: 20000
+  seed: 42
+  max_epochs: 1000
+wandb:
+  enable: false
+  mode: disabled

@@ -7,7 +7,7 @@ import open3d as o3d
 import torch
 from omegaconf import DictConfig
 
-from evaluate import patch_based_denoise
+from evaluate import apply_scdiff_inference_defaults, patch_based_denoise
 from models.model_loader import load_diffusion
 from models.train_utils import set_seed
 from utils.utils import NormalizeUnitSphere, write_array_to_xyz
@@ -22,7 +22,7 @@ def parse_args():
     parser.add_argument("--k", type=int, default=3, help="Patch oversampling factor.")
     parser.add_argument("--use_ema", action="store_true", help="Use EMA model for prediction.")
     parser.add_argument("--gpu", type=str, default="cuda:0", help="GPU to use.")
-    parser.add_argument("--steps", type=int, default=5, help="Number of steps for the diffusion.")
+    parser.add_argument("--steps", type=int, default=None, help="Number of reverse diffusion steps.")
     parser.add_argument("--niters", type=int, default=1, help="Number of outer denoising iterations.")
     parser.add_argument("--save_intermediate", action="store_true", help="Save intermediate sampling outputs.")
     parser.add_argument("--outlier_k", type=int, default=16, help="kNN size for mild outlier suppression.")
@@ -36,6 +36,7 @@ def parse_args():
     cfg = omegaconf.OmegaConf.merge(cfg, omegaconf.OmegaConf.create(vars(args)))
     cfg.restart = False
     cfg.local_rank = 0
+    apply_scdiff_inference_defaults(cfg)
     return cfg
 
 
@@ -63,7 +64,7 @@ def sample(
         pcl_noisy = o3d.io.read_point_cloud(cfg.data_path)
         pcl_noisy = torch.FloatTensor(np.asarray(pcl_noisy.points))
     else:
-        pcl_noisy = torch.FloatTensor(np.loadtxt(cfg.data_path))
+        pcl_noisy = torch.from_numpy(np.loadtxt(cfg.data_path, dtype=np.float32, ndmin=2)[:, :3])
 
     pcl_noisy, center, scale = NormalizeUnitSphere.normalize(pcl_noisy)
     data = {"pcl_noisy": pcl_noisy, "center": center, "scale": scale}
@@ -77,7 +78,7 @@ def sample(
             pcl_next, pcl_next_steps = patch_based_denoise(
                 model=model,
                 pcl_noisy=pcl_next,
-                patch_size=2048,
+                patch_size=cfg.data.get("npoints", 2048),
                 seed_k=cfg.k,
                 cfg=cfg,
                 save_intermediate=cfg.save_intermediate,
